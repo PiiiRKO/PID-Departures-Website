@@ -1,5 +1,7 @@
 # PID Departures
 
+**Current script version: 5.19.3** — download the latest version from the [project website](https://is.gd/PIDepartures).
+
 A Scriptable widget for checking Prague public transport departures at a glance.
 
 **Website:** [is.gd/PIDepartures](https://is.gd/PIDepartures)  
