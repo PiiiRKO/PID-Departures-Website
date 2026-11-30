@@ -9,6 +9,7 @@
   <img src="https://img.shields.io/badge/version-5.19.3-b51620" alt="Version 5.19.3">
   <img src="https://img.shields.io/badge/platform-iOS-2563eb" alt="iOS">
   <img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT License">
+  <a href="#czech-version"><img src="https://img.shields.io/badge/language-%F0%9F%87%A8%F0%9F%87%BF%20%C4%8Ce%C5%A1tina-blue" alt="Read in Czech"></a>
 </p>
 
 <p align="center">
@@ -88,6 +89,7 @@ PID Departures is an independent community project for Prague public transport. 
 
 ---
 
+<a id="czech-version"></a>
 <details>
 <summary>🇨🇿 Zobrazit českou verzi</summary>
 
