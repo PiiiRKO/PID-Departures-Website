@@ -2,7 +2,12 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: teal; icon-glyph: bus;
 
-// PID Timetable Widget v5.19.1
+// PID Timetable Widget v5.19.3
+// - Retry temporary GTFS trip lookup failures
+// - Reduce expanded-list direction lookup concurrency
+// - Add a subtle monochrome Christmas fleet indicator
+// - Match live vehicle positions to departures by GTFS trip ID
+// - Cache vehicle-position lookups to limit API requests
 // - Add circular and rectangular Lock Screen widgets
 // - Show up to 2 departures in circular and 3 in rectangular layout
 // - Display delay, wheelchair accessibility and air-conditioning indicators
@@ -23,6 +28,27 @@ const GPS_LOCATION_CACHE_MAX_AGE_MINUTES = 30;
 const GPS_LOCATION_CACHE_FALLBACK_MAX_AGE_HOURS = 24;
 const TRIP_NEXT_STOP_CACHE_FILENAME = "pid_trip_next_stop_cache.json";
 const TRIP_NEXT_STOP_CACHE_HOURS = 24;
+const CHRISTMAS_VEHICLE_CACHE_FILENAME = "pid_christmas_vehicle_cache.json";
+const CHRISTMAS_VEHICLE_CACHE_MINUTES = 4;
+const CHRISTMAS_VEHICLE_CACHE_FALLBACK_MINUTES = 10;
+const CHRISTMAS_VEHICLE_PAGE_SIZE = 1000;
+const CHRISTMAS_VEHICLE_MAX_PAGES = 5;
+
+const CHRISTMAS_VEHICLES = {
+  "2272": "tramvaj",
+  "1419": "tramvaj",
+  "8083": "tramvaj",
+  "8308": "tramvaj",
+  "8309": "tramvaj",
+  "7000": "tramvaj",
+  "9170": "tramvaj",
+  "9401": "tramvaj",
+  "4073": "autobus",
+  "6966": "autobus",
+  "5572": "tramvaj",
+  "407": "trolejbus"
+};
+
 let API_KEY = null;
 let tripNextStopCache = null;
 let ACTIVE_COLORS = null;
@@ -47,7 +73,7 @@ const MAX_PREVIEW_ROWS = 12;
 const SORT_BY_CLOSEST_STOP_ONLY = false;
 const SHOW_NEXT_ARRIVAL_INFO = false;
 
-const WIDGET_VERSION = "5.19.1";
+const WIDGET_VERSION = "5.19.3";
 const MAX_DETAIL_ROWS = 30;
 
 const AVERAGE_WALKING_SPEED_MPS = 1.3;
@@ -414,8 +440,12 @@ async function main() {
       );
     }
 
+    // Match current departures with live vehicle positions. Failure is non-fatal:
+    // the timetable remains usable and simply omits the Christmas indicator.
+    await annotateChristmasDepartures(apiResponse.departures || []);
+
     if (!config.runsInWidget && requestedAction === "details") {
-      await presentDepartureDetails(apiResponse, settings);
+      await presentDepartureDetails(apiResponse, settings, distanceMap);
       Script.complete();
       return;
     }
@@ -431,7 +461,7 @@ async function main() {
           : "Zastávky byly nalezeny, ale API nevrátilo nadcházející odjezdy."
       );
     } else {
-      widget = createWidget(
+      widget = await createWidget(
         apiResponse,
         distanceMap,
         gpsAccuracy
@@ -491,7 +521,7 @@ function getRouteBadgeHex(dep) {
   return "#007AFF";
 }
 
-async function presentDepartureDetails(apiResponse, settings) {
+async function presentDepartureDetails(apiResponse, settings, distanceMap) {
   const now = new Date();
   const departures = (apiResponse && Array.isArray(apiResponse.departures))
     ? apiResponse.departures.slice()
@@ -513,7 +543,41 @@ async function presentDepartureDetails(apiResponse, settings) {
           : " · všechny linky")
       : "Automaticky podle aktuální polohy GPS";
 
-  const rows = departures.slice(0, MAX_DETAIL_ROWS).map(dep => {
+  const visibleDepartures = departures.slice(0, MAX_DETAIL_ROWS);
+
+  // Use the canonical stop names returned in apiResponse.stops, matching
+  // the lookup performed by the widget. dep.stop.name may be missing or
+  // differ from the GTFS stop_name used by the trip stop_times endpoint.
+  const detailStopNames = {};
+  (apiResponse && Array.isArray(apiResponse.stops) ? apiResponse.stops : [])
+    .forEach(stop => {
+      if (!stop || !stop.stop_id) return;
+      const stopId = normalizeStopId(stop.stop_id);
+      const stopName = String(stop.stop_name || "").trim();
+      if (stopName) detailStopNames[stopId] = stopName;
+    });
+
+  // Reuse the same cached trip direction lookup as the widgets so the
+  // expanded board can show the next stop instead of a platform letter.
+  const detailNextStops = await mapWithConcurrency(
+    visibleDepartures,
+    2,
+    async dep => {
+      const stop = dep && dep.stop ? dep.stop : {};
+      const originName = detailStopNames[normalizeStopId(stop.id)] ||
+        String(stop.name || "");
+      if (!originName) return null;
+
+      const result = await getNextStopFromTrip(dep, originName, stop.id);
+      return result ? result.stopName : null;
+    }
+  );
+
+  // Group the expanded GPS board by physical stop first, then by direction.
+  // Stop platforms ending in "P" share the same base stop ID and are combined.
+  const stopGroups = new Map();
+
+  visibleDepartures.forEach((dep, index) => {
     const route = dep.route || {};
     const trip = dep.trip || {};
     const stop = dep.stop || {};
@@ -526,7 +590,7 @@ async function presentDepartureDetails(apiResponse, settings) {
     const minutesUntil = Math.floor((predicted - now) / 60000);
     const timeLabel = minutesUntil > 10
       ? fmtClock(predicted)
-      : (minutesUntil <= 0 ? "teď" : minutesUntil + " min");
+      : (minutesUntil <= 0 ? tr("teď", "now") : minutesUntil + " min");
 
     let delayLabel = "";
     if (scheduled && Number.isFinite(scheduled.getTime())) {
@@ -540,20 +604,103 @@ async function presentDepartureDetails(apiResponse, settings) {
     const indicators = [];
     if (trip.is_wheelchair_accessible) indicators.push("♿");
     if (trip.is_air_conditioned) indicators.push("❄");
+    if (dep.is_christmas_vehicle) {
+      indicators.push(getChristmasIndicatorHtml());
+    }
 
-    const stopLabel = String(stop.name || "") +
-      (stop.platform_code ? " · " + stop.platform_code : "");
+    const stopId = normalizeStopId(stop.id || "");
+    const baseStopId = stopId.endsWith("P")
+      ? stopId.slice(0, -1)
+      : stopId;
+    const originName = detailStopNames[stopId] ||
+      detailStopNames[baseStopId] ||
+      String(stop.name || "").trim() ||
+      tr("Neznámá zastávka", "Unknown stop");
+    const nextStopName = detailNextStops[index]
+      ? String(detailNextStops[index]).trim()
+      : "";
 
-    return `
+    const stopKey = baseStopId || ("unknown-stop|" + index);
+    if (!stopGroups.has(stopKey)) {
+      const distance = distanceMap && typeof distanceMap[baseStopId] === "number"
+        ? distanceMap[baseStopId]
+        : Infinity;
+      stopGroups.set(stopKey, {
+        name: originName,
+        distance,
+        firstDeparture: predicted,
+        directions: new Map()
+      });
+    }
+
+    const stopGroup = stopGroups.get(stopKey);
+    if (predicted < stopGroup.firstDeparture) {
+      stopGroup.firstDeparture = predicted;
+    }
+
+    const directionKey = nextStopName
+      ? normalizeStopName(nextStopName)
+      : "__unknown_direction__";
+    if (!stopGroup.directions.has(directionKey)) {
+      stopGroup.directions.set(directionKey, {
+        label: nextStopName
+          ? originName + " → " + nextStopName
+          : tr("Směr se nepodařilo určit", "Direction unavailable"),
+        firstDeparture: predicted,
+        rows: []
+      });
+    }
+
+    const directionGroup = stopGroup.directions.get(directionKey);
+    if (predicted < directionGroup.firstDeparture) {
+      directionGroup.firstDeparture = predicted;
+    }
+
+    const rowHtml = `
       <div class="departure">
         <div class="route" style="background:${getRouteBadgeHex(dep)}">${escapeHtml(route.short_name || "?")}</div>
         <div class="details">
-          <div class="destination">${escapeHtml(trip.headsign || "Neznámý směr")} ${delayLabel} <span class="indicators">${indicators.join(" ")}</span></div>
-          <div class="stop">${escapeHtml(stopLabel)}</div>
+          <div class="destination">${escapeHtml(trip.headsign || tr("Neznámý směr", "Unknown direction"))} ${delayLabel} <span class="indicators">${indicators.join(" ")}</span></div>
         </div>
         <div class="time">${escapeHtml(timeLabel)}</div>
       </div>`;
-  }).join("");
+
+    directionGroup.rows.push({
+      time: predicted,
+      html: rowHtml
+    });
+  });
+
+  // GPS distance determines the stop order. Without GPS distance (e.g. manual
+  // stop mode), retain a stable order based on the first upcoming departure.
+  const rows = Array.from(stopGroups.values())
+    .sort((a, b) => {
+      if (a.distance !== b.distance) return a.distance - b.distance;
+      return a.firstDeparture.getTime() - b.firstDeparture.getTime();
+    })
+    .map(stopGroup => {
+      const directionsHtml = Array.from(stopGroup.directions.values())
+        .sort((a, b) => a.firstDeparture.getTime() - b.firstDeparture.getTime())
+        .map(directionGroup => {
+          const directionRows = directionGroup.rows
+            .sort((a, b) => a.time.getTime() - b.time.getTime())
+            .map(row => row.html)
+            .join("");
+          return `
+            <div class="direction-subgroup">
+              <div class="direction-heading">${escapeHtml(directionGroup.label)}</div>
+              <div class="group-divider"></div>
+              ${directionRows}
+            </div>`;
+        })
+        .join("");
+
+      return `
+        <section class="stop-group">
+          ${directionsHtml}
+        </section>`;
+    })
+    .join("");
 
   const errorText = apiResponse && apiResponse.error
     ? escapeHtml(apiResponse.error)
@@ -589,9 +736,19 @@ body {
 h1 { margin: 2px 0 4px; color: var(--text); font-size: 23px; font-weight: 750; }
 .subtitle { color: var(--muted); font-size: 13px; line-height: 1.4; margin-bottom: 16px; }
 .count { color: var(--muted); font-size: 12px; margin: 0 0 10px; }
+.stop-group { margin: 0 0 20px; }
+.direction-subgroup { margin: 0 0 12px; }
+.direction-heading {
+  color: var(--text); font-size: 17px; line-height: 1.3;
+  font-weight: 800; margin: 0 0 6px; overflow-wrap: anywhere;
+}
+.group-divider {
+  height: 2px; border-radius: 2px; background: #e34b43;
+  margin: 0 0 8px;
+}
 .departure {
   display: flex; align-items: center; gap: 10px;
-  padding: 11px 10px; margin: 0 0 8px;
+  padding: 11px 10px; margin: 0 0 7px;
   border-radius: 13px; background: var(--card); color: var(--text);
 }
 .route {
@@ -604,13 +761,16 @@ h1 { margin: 2px 0 4px; color: var(--text); font-size: 23px; font-weight: 750; }
   color: var(--text); font-size: 14px; font-weight: 650;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.stop {
-  margin-top: 3px; color: var(--muted); font-size: 11px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
 .time { min-width: 52px; text-align: right; color: var(--text); font-size: 15px; font-weight: 750; }
 .delay { color: #e58b18; font-size: 11px; }
 .indicators { color: #1685db; font-size: 13px; }
+.christmas-indicator {
+  display: inline-block;
+  width: 11px;
+  height: 13px;
+  vertical-align: -2px;
+  color: #6f7782;
+}
 .empty { padding: 18px 14px; border-radius: 12px; background: var(--empty); color: var(--text); font-size: 14px; }
 .footer { margin-top: 16px; color: var(--muted); font-size: 11px; text-align: center; }
 </style>
@@ -922,9 +1082,9 @@ async function showAppearanceMenu(currentSettings) {
   alert.addAction(tr("Podle systému", "System"));
   alert.addAction(tr("Světlý", "Light"));
   alert.addAction(tr("Tmavý", "Dark"));
-  alert.addCancelAction(tr("Zpět", "Back"));
+  alert.addAction(tr("Zpět", "Back"));
   const choice = await alert.presentAlert();
-  if (choice < 0) return currentSettings;
+  if (choice === 3 || choice < 0) return currentSettings;
 
   const theme = ["system", "light", "dark"][choice];
   const value = Object.assign({}, currentSettings || { mode: "gps" }, { theme });
@@ -946,10 +1106,10 @@ async function showLanguageMenu(currentSettings) {
   alert.message = tr("Vyber jazyk widgetu a jeho nastavení.", "Choose the language of the widget and its settings.");
   alert.addAction("🇨🇿 Čeština");
   alert.addAction("🇬🇧 English");
-  alert.addCancelAction(tr("Zpět", "Back"));
+  alert.addAction(tr("Zpět", "Back"));
 
   const choice = await alert.presentAlert();
-  if (choice < 0) return currentSettings;
+  if (choice === 2 || choice < 0) return currentSettings;
 
   const language = choice === 1 ? "en" : "cs";
   const value = Object.assign({}, currentSettings || { mode: "gps" }, { language });
@@ -1109,10 +1269,11 @@ async function chooseStopFromDatabase() {
     letters.forEach(letter =>
       letterAlert.addAction(letter + " · " + letterCounts.get(letter))
     );
-    letterAlert.addCancelAction(tr("Zpět", "Back"));
+    letterAlert.addAction(tr("Zpět", "Back"));
 
     const letterChoice = await letterAlert.presentAlert();
-    if (letterChoice < 0 || letterChoice >= letters.length) return { __backToStopMethod: true };
+    if (letterChoice === letters.length || letterChoice < 0) return { __backToStopMethod: true };
+    if (letterChoice >= letters.length) continue;
 
     const selectedLetter = letters[letterChoice];
     const matches = allStops.filter(
@@ -1138,7 +1299,7 @@ async function chooseStopFromDatabase() {
         listAlert.addAction(tr("Další výsledky", "More results"));
       }
       listAlert.addAction(tr("Změnit písmeno", "Choose another letter"));
-      listAlert.addCancelAction(tr("Zpět", "Back"));
+      listAlert.addAction(tr("Zpět", "Back"));
 
       const choice = await listAlert.presentAlert();
 
@@ -1154,7 +1315,8 @@ async function chooseStopFromDatabase() {
         continue;
       }
 
-      if (choice === changeLetterIndex || choice < 0) {
+      const backIndex = changeLetterIndex + 1;
+      if (choice === changeLetterIndex || choice === backIndex || choice < 0) {
         // Back from the stop list returns to the letter selector.
         break;
       }
@@ -1164,30 +1326,45 @@ async function chooseStopFromDatabase() {
   }
 }
 
-async function chooseStopForManualSelection() {
-  // Keep the method selector in the navigation stack. Back from a nearby
-  // stop list or from the database letter selector returns here.
-  while (true) {
-    const alert = new Alert();
-    alert.title = tr("Způsob výběru zastávky", "How would you like to choose a stop?");
-    alert.message = tr("Jak chceš zastávku najít?", "How would you like to find the stop?");
-    alert.addAction(tr("Nejbližší zastávky podle GPS", "Nearby stops using GPS"));
-    alert.addAction(tr("Kompletní seznam zastávek", "Full list of stops"));
-    alert.addCancelAction(tr("Zpět", "Back"));
+async function chooseStopForManualSelection(preferredMethod) {
+  // When returning from the direction picker, reopen the same stop source
+  // directly. Back from that list then unwinds to the method selector.
+  let method = preferredMethod || null;
 
-    const choice = await alert.presentAlert();
-    if (choice === 0) {
+  while (true) {
+    if (!method) {
+      const alert = new Alert();
+      alert.title = tr("Způsob výběru zastávky", "How would you like to choose a stop?");
+      alert.message = tr("Jak chceš zastávku najít?", "How would you like to find the stop?");
+      alert.addAction(tr("Nejbližší zastávky podle GPS", "Nearby stops using GPS"));
+      alert.addAction(tr("Kompletní seznam zastávek", "Full list of stops"));
+      alert.addAction(tr("Zpět", "Back"));
+
+      const choice = await alert.presentAlert();
+      if (choice === 0) method = "nearby";
+      else if (choice === 1) method = "database";
+      else return null;
+    }
+
+    if (method === "nearby") {
       const stop = await chooseStopFromNearbyGPS();
-      if (stop) return stop;
+      if (stop) return Object.assign({}, stop, { __selectionMethod: "nearby" });
+      method = null;
       continue;
     }
-    if (choice === 1) {
+
+    if (method === "database") {
       const stop = await chooseStopFromDatabase();
-      if (stop && stop.__backToStopMethod) continue;
-      if (stop) return stop;
+      if (stop && stop.__backToStopMethod) {
+        method = null;
+        continue;
+      }
+      if (stop) return Object.assign({}, stop, { __selectionMethod: "database" });
+      method = null;
       continue;
     }
-    return null;
+
+    method = null;
   }
 }
 
@@ -1282,7 +1459,7 @@ async function chooseStopFromNearbyGPS() {
     });
 
     if (hasNextPage) listAlert.addAction(tr("Další výsledky", "More results"));
-    listAlert.addCancelAction(tr("Zpět", "Back"));
+    listAlert.addAction(tr("Zpět", "Back"));
 
     const choice = await listAlert.presentAlert();
 
@@ -1297,6 +1474,11 @@ async function chooseStopFromNearbyGPS() {
     if (hasNextPage && choice === pageItems.length) {
       page++;
       continue;
+    }
+
+    // The explicit final action is the Back button.
+    if (choice === pageItems.length + (hasNextPage ? 1 : 0) || choice < 0) {
+      return null;
     }
 
     return null;
@@ -1346,12 +1528,16 @@ function saveTripNextStopCache() {
   }
 }
 
-async function getNextStopFromTrip(dep, selectedStopName) {
+async function getNextStopFromTrip(dep, selectedStopName, selectedStopId) {
   const tripId = String(dep && dep.trip && dep.trip.id || "").trim();
   if (!tripId) return null;
 
   const cache = loadTripNextStopCache();
-  const cacheKey = normalizeStopName(selectedStopName) + "|" + tripId;
+  const normalizedStopId = normalizeStopId(selectedStopId);
+  const cacheStopKey = normalizedStopId
+    ? "id:" + normalizedStopId
+    : "name:" + normalizeStopName(selectedStopName);
+  const cacheKey = cacheStopKey + "|" + tripId;
   const cached = cache[cacheKey];
   const cacheAge = cached && cached.updatedAt
     ? Date.now() - new Date(cached.updatedAt).getTime()
@@ -1363,28 +1549,75 @@ async function getNextStopFromTrip(dep, selectedStopName) {
     cacheAge >= 0 &&
     cacheAge < TRIP_NEXT_STOP_CACHE_HOURS * 60 * 60 * 1000
   ) {
-    return cached.nextStopName
-      ? {
-          tripId,
-          stopName: cached.nextStopName,
-          route: String(dep.route && dep.route.short_name || "?"),
-          headsign: String(dep.trip && dep.trip.headsign || "")
-        }
-      : null;
+    if (cached.nextStopName) {
+      return {
+        tripId,
+        stopName: cached.nextStopName,
+        route: String(dep.route && dep.route.short_name || "?"),
+        headsign: String(dep.trip && dep.trip.headsign || "")
+      };
+    }
+    // A terminal stop is a valid negative result. Older empty cache entries
+    // without this flag are treated as unresolved and retried.
+    if (cached.terminal === true) return null;
   }
 
   const url =
     "https://api.golemio.cz/v2/public/gtfs/trips/" +
     encodeURIComponent(tripId) +
     "?scopes[]=info&scopes[]=stop_times";
-  const req = new Request(url);
-  req.timeoutInterval = API_TIMEOUT_SECONDS;
-  req.headers = {
-    "Accept": "application/json",
-    "X-Access-Token": API_KEY
-  };
+  let payload = null;
+  let lastError = null;
 
-  const payload = await req.loadJSON();
+  // GTFS trip lookups can be temporarily rate-limited, especially when the
+  // expanded board resolves many later departures at once.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const req = new Request(url);
+    req.timeoutInterval = API_TIMEOUT_SECONDS;
+    req.headers = {
+      "Accept": "application/json",
+      "X-Access-Token": API_KEY
+    };
+
+    try {
+      payload = await req.loadJSON();
+
+      const status = req.response && req.response.statusCode
+        ? req.response.statusCode
+        : 0;
+
+      if (status === 429 || status >= 500) {
+        throw new Error("Golemio GTFS HTTP " + status);
+      }
+
+      if (status >= 400) {
+        throw new Error("Golemio GTFS HTTP " + status);
+      }
+
+      break;
+    } catch (e) {
+      lastError = e;
+      const status = req.response && req.response.statusCode
+        ? req.response.statusCode
+        : 0;
+      const retryable = status === 0 || status === 429 || status >= 500;
+
+      if (!retryable || attempt === 2) {
+        console.warn(
+          "Směr spoje " + tripId + " se nepodařilo načíst: " +
+          (e.message || String(e))
+        );
+        throw e;
+      }
+
+      await waitForMilliseconds(attempt === 0 ? 1200 : 2500);
+    }
+  }
+
+  if (!payload) {
+    throw lastError || new Error("Golemio GTFS nevrátilo data spoje.");
+  }
+
   const trip = payload && payload.data ? payload.data : payload;
   const collection = trip && trip.stop_times;
   const features = collection && Array.isArray(collection.features)
@@ -1397,25 +1630,44 @@ async function getNextStopFromTrip(dep, selectedStopName) {
     return Number(pa.stop_sequence || 0) - Number(pb.stop_sequence || 0);
   });
 
-  const selected = normalizeStopName(selectedStopName);
-  const index = features.findIndex(feature => {
-    const p = feature && feature.properties ? feature.properties : {};
-    return normalizeStopName(p.stop_name) === selected;
-  });
+  // Prefer the exact GTFS stop ID. Names are only a fallback because one
+  // public stop can have several platform IDs and names may repeat in a trip.
+  let index = -1;
+  if (normalizedStopId) {
+    index = features.findIndex(feature => {
+      const p = feature && feature.properties ? feature.properties : {};
+      return normalizeStopId(p.stop_id) === normalizedStopId;
+    });
+  }
 
-  const next = index >= 0 && index + 1 < features.length
+  if (index < 0) {
+    const selected = normalizeStopName(selectedStopName);
+    index = features.findIndex(feature => {
+      const p = feature && feature.properties ? feature.properties : {};
+      return normalizeStopName(p.stop_name) === selected;
+    });
+  }
+
+  // Do not cache a failed match: transient/incomplete data must be retried
+  // on the next refresh rather than hiding the direction for 24 hours.
+  if (index < 0) return null;
+
+  const next = index + 1 < features.length
     ? features[index + 1].properties
     : null;
   const nextStopName = next && next.stop_name
-    ? String(next.stop_name)
+    ? String(next.stop_name).trim()
     : null;
+  const updatedAt = new Date().toISOString();
 
-  // Cache only successful API responses, including a valid end-of-route result.
-  cache[cacheKey] = {
-    nextStopName,
-    updatedAt: new Date().toISOString()
-  };
-  saveTripNextStopCache();
+  if (nextStopName) {
+    cache[cacheKey] = { nextStopName, updatedAt };
+    saveTripNextStopCache();
+  } else {
+    // Cache only a confirmed end-of-trip result, not an unsuccessful lookup.
+    cache[cacheKey] = { nextStopName: null, terminal: true, updatedAt };
+    saveTripNextStopCache();
+  }
 
   return nextStopName
     ? {
@@ -1452,7 +1704,7 @@ async function mapWithConcurrency(items, limit, callback) {
 
 async function filterDeparturesByNextStop(departures, selectedStopName, wantedNextStop) {
   const results = await mapWithConcurrency(departures || [], 6, async dep => {
-    const next = await getNextStopFromTrip(dep, selectedStopName);
+    const next = await getNextStopFromTrip(dep, selectedStopName, dep && dep.stop && dep.stop.id);
     return next && normalizeStopName(next.stopName) === normalizeStopName(wantedNextStop)
       ? dep
       : null;
@@ -1467,7 +1719,7 @@ async function chooseDirectionForStop(stop) {
   const sampled = departures.slice(0, 24);
 
   const nextStops = await mapWithConcurrency(sampled, 6, async dep =>
-    await getNextStopFromTrip(dep, stop.name)
+    await getNextStopFromTrip(dep, stop.name, dep && dep.stop && dep.stop.id)
   );
 
   const directions = new Map();
@@ -1518,7 +1770,7 @@ async function chooseDirectionForStop(stop) {
       item.nextStopName + " · " + tr("linky ", "routes ") + routes.join(", ")
     );
   });
-  alert.addCancelAction(tr("Zpět", "Back"));
+  alert.addAction(tr("Zpět", "Back"));
 
   const choice = await alert.presentAlert();
   if (choice < 0 || choice >= options.length) return null;
@@ -1539,16 +1791,16 @@ async function chooseRoutesForDirection(direction) {
   alert.title = tr("Jaké linky zobrazovat?", "Which routes should be shown?");
   alert.message =
     tr("Směr: ", "Direction: ") + direction.nextStopName +
-    "\\n" + tr("Můžeš zobrazit všechny linky v tomto směru, nebo jen jednu vybranou.", "Show all routes in this direction or select a single route.");
+    "\n" + tr("Můžeš zobrazit všechny linky v tomto směru, nebo jen jednu vybranou.", "Show all routes in this direction or select a single route.");
 
   alert.addAction(tr("Všechny linky v tomto směru", "All routes in this direction"));
   routes.forEach(route =>
     alert.addAction(tr("Pouze linka ", "Route ") + route)
   );
-  alert.addCancelAction(tr("Zpět", "Back"));
+  alert.addAction(tr("Zpět", "Back"));
 
   const choice = await alert.presentAlert();
-  if (choice < 0) return null;
+  if (choice < 0 || choice > routes.length) return null;
 
   if (choice === 0) {
     return {
@@ -1580,8 +1832,8 @@ async function showStopSettingsMenu(currentSettings) {
 
     alert.message =
       currentModeText +
-      "\\n" + tr("Databáze zastávek: ", "Stops database: ") + databaseStopCount +
-      "\\n" + tr("Režim spuštění: ", "Run mode: ") + (config.runsInWidget ? "widget" : "Scriptable app");
+      "\n" + tr("Databáze zastávek: ", "Stops database: ") + databaseStopCount +
+      "\n" + tr("Režim spuštění: ", "Run mode: ") + (config.runsInWidget ? "widget" : "Scriptable app");
 
     alert.addAction(tr("Vybrat zastávku a směr", "Choose stop and direction"));
     alert.addAction(tr("Používat automaticky podle GPS", "Use automatic GPS detection"));
@@ -1599,10 +1851,12 @@ async function showStopSettingsMenu(currentSettings) {
       // Back from direction returns to stop selection; Back from route
       // filter returns to direction selection without losing the stop.
       let selectionSaved = false;
+      let selectionMethod = null;
 
       while (!selectionSaved) {
-        const stop = await chooseStopForManualSelection();
+        const stop = await chooseStopForManualSelection(selectionMethod);
         if (!stop) break;
+        selectionMethod = stop.__selectionMethod || null;
 
         let returnToStopSelection = false;
 
@@ -1639,7 +1893,7 @@ async function showStopSettingsMenu(currentSettings) {
             : tr("linka ", "route ") + routeSelection.routeShortName;
           const saved = new Alert();
           saved.title = tr("Nastavení uloženo", "Settings saved");
-          saved.message = stop.name + " → " + direction.nextStopName + "\\n" + routeDescription;
+          saved.message = stop.name + " → " + direction.nextStopName + "\n" + routeDescription;
           saved.addAction(tr("Pokračovat", "Continue"));
           await saved.presentAlert();
           selectionSaved = true;
@@ -2062,6 +2316,189 @@ async function getDepartureData(stopIds) {
 }
 
 //////////////////////////////
+// --- CHRISTMAS FLEET ---
+//////////////////////////////
+
+function getChristmasVehicleCachePath() {
+  return localFM.joinPath(
+    localFM.documentsDirectory(),
+    CHRISTMAS_VEHICLE_CACHE_FILENAME
+  );
+}
+
+function readChristmasVehicleCache() {
+  try {
+    const path = getChristmasVehicleCachePath();
+    if (!localFM.fileExists(path)) return null;
+
+    const parsed = JSON.parse(localFM.readString(path));
+    if (
+      parsed &&
+      parsed.updatedAt &&
+      parsed.byTripId &&
+      typeof parsed.byTripId === "object"
+    ) {
+      return parsed;
+    }
+  } catch (e) {
+    console.warn("Cache vánočních vozidel nelze načíst: " + e);
+  }
+
+  return null;
+}
+
+function saveChristmasVehicleCache(byTripId) {
+  try {
+    localFM.writeString(
+      getChristmasVehicleCachePath(),
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        byTripId
+      })
+    );
+  } catch (e) {
+    console.warn("Cache vánočních vozidel nelze uložit: " + e);
+  }
+}
+
+async function fetchChristmasVehicleTripMap() {
+  const byTripId = {};
+
+  for (
+    let page = 0;
+    page < CHRISTMAS_VEHICLE_MAX_PAGES;
+    page++
+  ) {
+    const offset = page * CHRISTMAS_VEHICLE_PAGE_SIZE;
+    const url =
+      "https://api.golemio.cz/v2/vehiclepositions" +
+      "?limit=" + CHRISTMAS_VEHICLE_PAGE_SIZE +
+      "&offset=" + offset;
+
+    const req = new Request(url);
+    req.timeoutInterval = API_TIMEOUT_SECONDS;
+    req.headers = {
+      "X-Access-Token": API_KEY,
+      "Accept": "application/json"
+    };
+
+    const response = await req.loadJSON();
+    const features = response && Array.isArray(response.features)
+      ? response.features
+      : [];
+
+    for (const feature of features) {
+      const properties = feature && feature.properties
+        ? feature.properties
+        : {};
+      const trip = properties.trip || {};
+      const gtfs = trip.gtfs || {};
+
+      const registrationNumber = String(
+        trip.vehicle_registration_number == null
+          ? ""
+          : trip.vehicle_registration_number
+      );
+      const expectedType = CHRISTMAS_VEHICLES[registrationNumber];
+      const agency = String(
+        trip.agency_name && trip.agency_name.real || ""
+      ).trim();
+      const vehicleType = String(
+        trip.vehicle_type && trip.vehicle_type.description_cs || ""
+      ).trim();
+      const tripId = String(gtfs.trip_id || "").trim();
+
+      // Match all three identifiers to avoid collisions with other operators.
+      if (
+        expectedType &&
+        agency === "DP PRAHA" &&
+        vehicleType === expectedType &&
+        tripId
+      ) {
+        byTripId[tripId] = {
+          registrationNumber,
+          vehicleType
+        };
+      }
+    }
+
+    if (features.length < CHRISTMAS_VEHICLE_PAGE_SIZE) break;
+  }
+
+  return byTripId;
+}
+
+async function getChristmasVehicleTripMap() {
+  const cached = readChristmasVehicleCache();
+  const cacheAge = cached && cached.updatedAt
+    ? Date.now() - new Date(cached.updatedAt).getTime()
+    : Infinity;
+
+  if (
+    cached &&
+    Number.isFinite(cacheAge) &&
+    cacheAge >= 0 &&
+    cacheAge < CHRISTMAS_VEHICLE_CACHE_MINUTES * 60 * 1000
+  ) {
+    return cached.byTripId;
+  }
+
+  try {
+    const byTripId = await fetchChristmasVehicleTripMap();
+    saveChristmasVehicleCache(byTripId);
+    return byTripId;
+  } catch (e) {
+    console.warn("Načtení vánočních vozidel selhalo: " + e);
+
+    // A short-lived fallback avoids losing the indicator during a brief
+    // API outage, without trusting old vehicle positions for too long.
+    if (
+      cached &&
+      Number.isFinite(cacheAge) &&
+      cacheAge >= 0 &&
+      cacheAge < CHRISTMAS_VEHICLE_CACHE_FALLBACK_MINUTES * 60 * 1000
+    ) {
+      return cached.byTripId;
+    }
+
+    return {};
+  }
+}
+
+async function annotateChristmasDepartures(departures) {
+  const list = Array.isArray(departures) ? departures : [];
+  if (list.length === 0) return;
+
+  const tripMap = await getChristmasVehicleTripMap();
+
+  for (const dep of list) {
+    const tripId = String(dep && dep.trip && dep.trip.id || "").trim();
+    const match = tripId ? tripMap[tripId] : null;
+
+    dep.is_christmas_vehicle = !!match;
+    if (match) {
+      dep.christmas_vehicle_registration_number =
+        match.registrationNumber;
+    }
+  }
+}
+
+function addChristmasIndicator(container, size) {
+  const symbol = SFSymbol.named("tree.fill");
+  if (!symbol) return;
+
+  const image = container.addImage(symbol.image);
+  image.imageSize = new Size(size, size);
+  image.tintColor = (ACTIVE_COLORS || COLORS).textSecondary;
+}
+
+function getChristmasIndicatorHtml() {
+  return '<svg class="christmas-indicator" viewBox="0 0 12 14" aria-label="Vánoční vozidlo" role="img">' +
+    '<path fill="currentColor" d="M6 0 2.1 5h2L1.7 8.5h2.1L1 12h10l-2.8-3.5h2.1L7.9 5h2L6 0Zm-.7 12.1h1.4V14H5.3v-1.9Z"/>' +
+    '</svg>';
+}
+
+//////////////////////////////
 // --- ROUTE COLORS ---
 //////////////////////////////
 
@@ -2124,7 +2561,7 @@ function getDepartureDate(dep) {
 // --- WIDGET ---
 //////////////////////////////
 
-function createWidget(apiResponse, distanceMap, gpsAccuracy) {
+async function createWidget(apiResponse, distanceMap, gpsAccuracy) {
   const departures = apiResponse.departures || [];
   const stops = apiResponse.stops || [];
 
@@ -2401,40 +2838,75 @@ function createWidget(apiResponse, distanceMap, gpsAccuracy) {
   else if (platformCount === 4) totalRows = 8;
   else totalRows = 7;
 
+  // Resolve next stops only for departures that can actually be displayed.
+  // The existing 24-hour cache avoids repeating successful Golemio lookups.
+  const nextStopLimit = isAccessoryWidget
+    ? 0
+    : (isSmallWidget || config.widgetFamily === "medium" ? 3 : totalRows);
+  const itemsNeedingDirection = stream.slice(0, nextStopLimit);
+
+  const nextStops = await mapWithConcurrency(
+    itemsNeedingDirection,
+    4,
+    async item => {
+      const dep = item.dep || {};
+      const stop = dep.stop || {};
+      const stopId = String(stop.id || "");
+      const baseId = stopId.endsWith("P") ? stopId.slice(0, -1) : stopId;
+      const stopInfo = stopDataMap[baseId] || stopDataMap[stopId] || {};
+      const originName = stopInfo.name || stop.name || "";
+      if (!originName) return null;
+      const result = await getNextStopFromTrip(dep, originName, stop.id);
+      return result ? result.stopName : null;
+    }
+  );
+
+  itemsNeedingDirection.forEach((item, index) => {
+    item.nextStopName = nextStops[index] || null;
+  });
+
   const picked = stream.slice(0, totalRows);
 
-  // Consolidate by canonical platform.
-
+  // Group by physical stop and, when available, the next stop in the trip.
   const buckets = new Map();
 
   for (const item of picked) {
-    if (!buckets.has(item.stopIdP)) {
-      buckets.set(item.stopIdP, []);
+    const stopIdP = item.stopIdP;
+    const platformCode = item.dep && item.dep.stop
+      ? String(item.dep.stop.platform_code || "")
+      : "";
+    const directionKey = item.nextStopName
+      ? normalizeStopName(item.nextStopName)
+      : "__platform__" + platformCode;
+    const groupKey = stopIdP + "|" + directionKey;
+
+    if (!buckets.has(groupKey)) {
+      buckets.set(groupKey, {
+        stopIdP,
+        nextStopName: item.nextStopName || null,
+        items: []
+      });
     }
 
-    buckets.get(item.stopIdP).push(item);
+    buckets.get(groupKey).items.push(item);
   }
 
-  // Closest platform first.
-
-  const platformOrder = Array.from(buckets.entries())
-    .map(([stopIdP, items]) => {
-      const baseId = stopIdP.slice(0, -1);
-
-      const info =
-        stopDataMap[baseId] ||
-        stopDataMap[stopIdP] ||
-        {};
-
+  // Closest stop first; retain chronological order within each direction.
+  const platformOrder = Array.from(buckets.values())
+    .map(group => {
+      const baseId = group.stopIdP.slice(0, -1);
+      const info = stopDataMap[baseId] || stopDataMap[group.stopIdP] || {};
       return {
-        stopIdP: stopIdP,
+        ...group,
         distance: typeof info.distance === "number"
           ? info.distance
-          : getDist(stopIdP)
+          : getDist(group.stopIdP)
       };
     })
-    .sort((a, b) => a.distance - b.distance)
-    .map(item => item.stopIdP);
+    .sort((a, b) => {
+      if (a.distance !== b.distance) return a.distance - b.distance;
+      return (a.items[0].predicted || 0) - (b.items[0].predicted || 0);
+    });
 
   // ============================
   // RENDER: LOCK SCREEN RECTANGULAR
@@ -2656,10 +3128,12 @@ function createWidget(apiResponse, distanceMap, gpsAccuracy) {
 
     // Do not add a flexible spacer above the first platform:
     // keep the large-widget header aligned with the medium widget header.
-    for (const stopIdP of platformsToShow) {
+    for (const group of platformsToShow) {
       if (emitted >= totalRows) break;
 
-      const items = buckets.get(stopIdP) || [];
+      const stopIdP = group.stopIdP;
+      const items = group.items || [];
+      const nextStopName = group.nextStopName;
 
       const baseId = stopIdP.slice(0, -1);
 
@@ -2691,7 +3165,8 @@ function createWidget(apiResponse, distanceMap, gpsAccuracy) {
         widget,
         stopName,
         platformCode,
-        info.distance
+        info.distance,
+        nextStopName
       );
 
       widget.addSpacer(0);
@@ -2800,10 +3275,11 @@ function renderSmallDepartureRow(widget, item, now) {
   const row = widget.addStack();
   row.layoutHorizontally();
   row.centerAlignContent();
-  row.spacing = 6;
+  // Reclaim a little horizontal room without changing the compact badge style.
+  row.spacing = 4;
 
   const badge = row.addStack();
-  badge.size = new Size(32, 25);
+  badge.size = new Size(30, 25);
   badge.centerAlignContent();
   badge.backgroundColor = getBadgeBackgroundColor(dep);
   badge.cornerRadius = 7;
@@ -2829,7 +3305,8 @@ function renderSmallDepartureRow(widget, item, now) {
   destination.font = Font.semiboldSystemFont(12);
   destination.textColor = (ACTIVE_COLORS || COLORS).textPrimary;
   destination.lineLimit = 1;
-  destination.minimumScaleFactor = 0.9;
+  // Allow long destinations to shrink slightly before Scriptable truncates them.
+  destination.minimumScaleFactor = 0.82;
 
   const indicators = destinationLine.addStack();
   indicators.layoutHorizontally();
@@ -2863,10 +3340,19 @@ function renderSmallDepartureRow(widget, item, now) {
     air.textColor = (ACTIVE_COLORS || COLORS).acBlue;
   }
 
-  const stopName = middle.addText(String(stop.name || ""));
+  if (dep.is_christmas_vehicle) {
+    addChristmasIndicator(indicators, 10);
+  }
+
+  const originName = String(stop.name || "");
+  const directionLabel = item.nextStopName
+    ? originName + " → " + item.nextStopName
+    : originName;
+  const stopName = middle.addText(directionLabel);
   stopName.font = Font.systemFont(10.5);
   stopName.textColor = (ACTIVE_COLORS || COLORS).textSecondary;
   stopName.lineLimit = 1;
+  stopName.minimumScaleFactor = 0.82;
 
   row.addSpacer();
 
@@ -2875,7 +3361,7 @@ function renderSmallDepartureRow(widget, item, now) {
     ? (ACTIVE_COLORS || COLORS).imminent
     : (isDelayed ? (ACTIVE_COLORS || COLORS).delayed : (ACTIVE_COLORS || COLORS).onTime);
 
-  const time = row.addText(minutesUntil > 10 ? fmtClock(predicted) : String(minutesUntil));
+  const time = row.addText(minutesUntil > 10 ? fmtClock(predicted) : String(minutesUntil) + "′");
   time.font = Font.boldSystemFont(14);
   time.textColor = timeColor;
   time.rightAlignText();
@@ -2971,13 +3457,20 @@ function renderMediumDepartureRow(
     air.textColor = (ACTIVE_COLORS || COLORS).acBlue;
   }
 
+  if (dep.is_christmas_vehicle) {
+    addChristmasIndicator(indicators, 12);
+  }
+
   const stopId = String(stop.id || "");
   const baseId = stopId.endsWith("P") ? stopId.slice(0, -1) : stopId;
   const info = stopDataMap[baseId] || stopDataMap[stopId] || {};
   const stopName = info.name || stop.name || "";
   const platform = stop.platform_code || "";
 
-  const subtitle = middle.addText(stopName + (platform ? " · " + platform : ""));
+  const subtitleText = item.nextStopName
+    ? stopName + " → " + item.nextStopName
+    : stopName + (platform ? " · " + platform : "");
+  const subtitle = middle.addText(subtitleText);
   subtitle.font = Font.systemFont(9);
   subtitle.textColor = (ACTIVE_COLORS || COLORS).textSecondary;
   subtitle.lineLimit = 1;
@@ -2995,7 +3488,7 @@ function renderMediumDepartureRow(
     : (isDelayed ? (ACTIVE_COLORS || COLORS).delayed : (ACTIVE_COLORS || COLORS).onTime);
 
   const timeLabel = row.addText(
-    minutesUntil > 10 ? fmtClock(predicted) : String(minutesUntil)
+    minutesUntil > 10 ? fmtClock(predicted) : String(minutesUntil) + "′"
   );
   timeLabel.font = Font.boldSystemFont(15);
   timeLabel.textColor = timeColor;
@@ -3072,15 +3565,16 @@ function renderHeader(
   widget,
   stopName,
   platformCode,
-  distance
+  distance,
+  nextStopName
 ) {
   let walkLabel;
 
   if (typeof distance !== "number") {
-    walkLabel = "• vzdálenost n/a";
+    walkLabel = tr("• vzdálenost n/a", "• distance n/a");
 
   } else if (distance < 30) {
-    walkLabel = "• nearby";
+    walkLabel = tr("• v blízkosti", "• nearby");
 
   } else {
     const walkingSeconds =
@@ -3091,7 +3585,7 @@ function renderHeader(
         ? Math.ceil(walkingSeconds / 60)
         : Math.max(1, Math.round(walkingSeconds / 60));
 
-    walkLabel = "• " + roundedWalking + " min walk";
+    walkLabel = "• " + roundedWalking + tr(" min pěšky", " min walk");
   }
 
   const header = widget.addStack();
@@ -3101,13 +3595,12 @@ function renderHeader(
 
   const left = header.addStack();
 
-  const title = left.addText(
-    platformCode
-      ? String(stopName || "Zastávka") +
-        " — " +
-        String(platformCode)
-      : String(stopName || "Zastávka")
-  );
+  const headerTitle = nextStopName
+    ? String(stopName || "Zastávka") + " → " + String(nextStopName)
+    : (platformCode
+        ? String(stopName || "Zastávka") + " — " + String(platformCode)
+        : String(stopName || "Zastávka"));
+  const title = left.addText(headerTitle);
 
   title.font = Font.boldSystemFont(13);
   title.textColor = (ACTIVE_COLORS || COLORS).textPrimary;
@@ -3241,6 +3734,10 @@ function renderDepartureRow(
       air.textColor = (ACTIVE_COLORS || COLORS).acBlue;
     }
 
+    if (dep.is_christmas_vehicle) {
+      addChristmasIndicator(indicators, 12);
+    }
+
     indicators.addSpacer(0);
 
     if (SHOW_NEXT_ARRIVAL_INFO && stop.id) {
@@ -3311,7 +3808,7 @@ function renderDepartureRow(
   const timeLabel = right.addText(
     minutesUntil > 10
       ? fmtClock(predicted)
-      : String(minutesUntil)
+      : String(minutesUntil) + "′"
   );
 
   timeLabel.font = Font.boldSystemFont(16);
